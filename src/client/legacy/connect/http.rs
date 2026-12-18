@@ -12,7 +12,7 @@ use futures_util::future::Either;
 use http::uri::{Scheme, Uri};
 use pin_project_lite::pin_project;
 use socket2::TcpKeepalive;
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
 
@@ -68,6 +68,7 @@ struct Config {
     connect_timeout: Option<Duration>,
     enforce_http: bool,
     happy_eyeballs_timeout: Option<Duration>,
+    linger: Option<Duration>,
     tcp_keepalive_config: TcpKeepaliveConfig,
     local_address_ipv4: Option<Ipv4Addr>,
     local_address_ipv6: Option<Ipv6Addr>,
@@ -226,6 +227,7 @@ impl<R> HttpConnector<R> {
                 connect_timeout: None,
                 enforce_http: true,
                 happy_eyeballs_timeout: Some(Duration::from_millis(300)),
+                linger: None,
                 tcp_keepalive_config: TcpKeepaliveConfig::default(),
                 local_address_ipv4: None,
                 local_address_ipv6: None,
@@ -285,6 +287,22 @@ impl<R> HttpConnector<R> {
     #[inline]
     pub fn set_keepalive_retries(&mut self, retries: Option<u32>) {
         self.config_mut().tcp_keepalive_config.retries = retries;
+    }
+
+    /// Sets the `SO_LINGER` duration for TCP sockets.
+    ///
+    /// Default is `None`, leaving the socket's linger option unchanged.
+    ///
+    /// A zero duration enables abortive close: closing the socket discards
+    /// unsent data and resets the connection instead of closing it gracefully.
+    /// A nonzero duration may block socket closure while pending data is sent,
+    /// depending on the platform. This option does not close active connections.
+    ///
+    /// If the platform rejects the option, a warning is logged and the
+    /// connection attempt continues.
+    #[inline]
+    pub fn set_linger(&mut self, linger: Option<Duration>) {
+        self.config_mut().linger = linger;
     }
 
     /// Set that all sockets have `SO_NODELAY` set to the supplied value `nodelay`.
@@ -771,7 +789,13 @@ impl<'a> ConnectingTcp<'a> {
             }
         } else {
             ConnectingTcp {
-                preferred: ConnectingTcpRemote::new(remote_addrs, config.connect_timeout),
+                preferred: ConnectingTcpRemote::new(
+                    remote_addrs.filter_by_local_address(
+                        config.local_address_ipv4,
+                        config.local_address_ipv6,
+                    ),
+                    config.connect_timeout,
+                ),
                 fallback: None,
                 config,
             }
@@ -873,6 +897,12 @@ fn connect(
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
         .map_err(ConnectError::m("tcp open error"))?;
 
+    if let Some(linger) = config.linger {
+        if let Err(e) = socket.set_linger(Some(linger)) {
+            warn!("tcp set_linger error: {}", e);
+        }
+    }
+
     // When constructing a Tokio `TcpSocket` from a raw fd/socket, the user is
     // responsible for ensuring O_NONBLOCK is set.
     socket
@@ -962,7 +992,7 @@ fn connect(
     .map_err(ConnectError::m("tcp bind local error"))?;
 
     // Convert the `Socket` to a Tokio `TcpSocket`.
-    let socket = TcpSocket::from_std_stream(socket.into());
+    let socket = tokio::net::TcpSocket::from_std_stream(socket.into());
 
     if config.reuse_address {
         if let Err(e) = socket.set_reuseaddr(true) {
@@ -1041,7 +1071,6 @@ fn set_port(addr: &mut SocketAddr, host_port: u16, explicit: bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::net::SocketAddr;
 
     use ::http::Uri;
@@ -1049,7 +1078,7 @@ mod tests {
     use crate::client::legacy::connect::http::TcpKeepaliveConfig;
 
     use super::super::sealed::{Connect, ConnectSvc};
-    use super::{Config, ConnectError, HttpConnector};
+    use super::HttpConnector;
 
     use super::set_port;
 
@@ -1152,6 +1181,26 @@ mod tests {
         if let Some(ip) = bind_ip_v6 {
             assert_client_ip(format!("http://[::1]:{port}"), server6, ip.into()).await;
         }
+    }
+
+    #[tokio::test]
+    async fn local_address_filters_incompatible_remote_addrs_without_happy_eyeballs() {
+        use std::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+
+        let mut connector = HttpConnector::new();
+        connector.set_local_address(Some("::1".parse().unwrap()));
+        connector.set_happy_eyeballs_timeout(None);
+
+        let err = connect(
+            connector,
+            format!("http://127.0.0.1:{port}").parse().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(&*err.msg, "tcp connect error");
     }
 
     // NOTE: pnet crate that we use in this test doesn't compile on Windows
